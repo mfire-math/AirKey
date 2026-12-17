@@ -1,0 +1,39 @@
+/* 설정판 모양. 값은 선생님 디자인 기준(bogunon-design), 글꼴만 빙그레 메로나체.
+   민트 바탕 위 글자는 흰색이면 안 읽혀서 네이비로 쓴다. */
+* { font-family: "Binggrae Melona", "Noto Sans CJK KR", sans-serif; font-size: 16px; text-shadow: none; -gtk-icon-shadow: none; outline-width: 0; }
+window, .page, .page viewport { background: #F3FAF8; color: #1F2A44; }
+.title { font-size: 28px; font-weight: 700; }
+.name { font-size: 22px; font-weight: 700; }
+.caption { font-size: 14px; color: #5B6678; }
+
+.notice { background: #E8FAF8; color: #1F2A44; border-radius: 18px; padding: 14px 18px; }
+.notice.error { background: #FFF0F0; color: #A32020; }
+.card.active { box-shadow: 0 0 0 3px #63D7CC; }
+.card { background: #FFFFFF; border-radius: 28px; padding: 14px 20px; box-shadow: 0 4px 20px rgba(0, 0, 0, .05); margin: 2px 8px 6px 8px; }
+.tile { background: #E8FAF8; color: #177A70; border-radius: 16px; min-width: 52px; min-height: 52px; }
+.initial { font-size: 22px; font-weight: 700; color: #177A70; }
+.ready { color: #177A70; font-weight: 700; }
+
+button { background: #FFFFFF; color: #1F2A44; border: 1px solid #DCE7E6; border-radius: 20px; box-shadow: none; min-height: 46px; min-width: 46px; padding: 0 16px; transition: background-color 200ms ease, border-color 200ms ease; }
+button:hover, button:checked { background: #E8FAF8; border-color: #63D7CC; }
+button.primary { background: #63D7CC; border-color: #63D7CC; color: #1F2A44; font-weight: 700; }
+button.primary:hover { background: #55C9BE; border-color: #55C9BE; }
+button.key { background: #F3FAF8; font-weight: 700; }
+button.key.waiting { background: #1F2A44; border-color: #1F2A44; color: #FFFFFF; }
+button.more { padding: 0; font-weight: 700; }
+button.danger { color: #C62F2F; }
+button.danger:hover { background: #FFF0F0; border-color: #FF5A5A; }
+button.key:hover { background: #E8FAF8; border-color: #63D7CC; }
+button.key.waiting:hover { background: #1F2A44; }
+button:focus, button.key:focus, button.primary:focus { border-color: #177A70; box-shadow: 0 0 0 2px rgba(23, 122, 112, .35); }
+button:disabled, button.primary:disabled { background: #F5F5F5; border-color: #E3E8E8; color: #666666; }
+button.fab { background: #63D7CC; border: none; border-radius: 30px; min-width: 60px; min-height: 60px; padding: 0; font-size: 30px; font-weight: 700; box-shadow: 0 8px 24px rgba(0, 0, 0, .15); }
+button.fab:hover, button.fab:checked { background: #55C9BE; }
+button.fab:focus { box-shadow: 0 0 0 3px #177A70; }
+
+entry { background: #FFFFFF; color: #1F2A44; border: 1px solid #DCE7E6; border-radius: 18px; min-height: 52px; padding: 0 16px; box-shadow: none; }
+entry:focus { border-color: #177A70; }
+button.choice:checked { background: #E8FAF8; border-color: #177A70; color: #177A70; font-weight: 700; }
+
+popover, popover.background { background: #FFFFFF; border: 1px solid #DCE7E6; border-radius: 24px; box-shadow: 0 4px 20px rgba(0, 0, 0, .08); padding: 12px; }
+dialog, messagedialog { background: #FFFFFF; color: #1F2A44; }
