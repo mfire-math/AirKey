@@ -66,6 +66,7 @@ class Panel(Gtk.ApplicationWindow):
         self.waiting = None          # 새 키를 기다리는 항목 이름
         self.state = read_state()
         self.status = {}             # 기기 이름 → 상태 글자(남은 시간만 고칠 때)
+        self.asked = None            # 이미 물어본 새 기기(같은 것을 두 번 묻지 않게)
 
         self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         self.msg = label("", wrap=True, max_width_chars=60)
@@ -134,7 +135,36 @@ class Panel(Gtk.ApplicationWindow):
             self.tell(HINT)
         elif self.state["n"] != old["n"] and not self.waiting:
             self.tell(self.state["message"])
+        self.ask_new_device()
         return True
+
+    def ask_new_device(self):
+        """등록 중에 연결된 기기가 맞는지 묻는다(근처 다른 기기가 끼어들지 않게)."""
+        c = (self.state or {}).get("confirm")
+        key = c and c.get("id")
+        if not c or key == self.asked:
+            if not c:
+                self.asked = None
+            return
+        self.asked = key
+        self.present()
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.YES_NO, text=f"'{c['who']}'이(가) 연결됐어요.",
+                              secondary_text=f"'{c['label']}'(으)로 등록할까요? 모르는 기기면 '아니요'를 누르세요.")
+        yes = d.run() == Gtk.ResponseType.YES
+        d.destroy()
+        now = read_state()
+        if now is None:
+            self.asked = None            # 잠깐 못 읽었으면 다음에 다시 물음
+            return
+        if now.get("confirm") != c:
+            return                   # 그사이 시간이 지나거나 끊김
+        try:
+            command(f"{'approve' if yes else 'reject'}:{c['id']}")
+            self.tell("등록하는 중…" if yes else "거절했어요. 등록할 기기에서 다시 연결해 주세요.")
+        except OSError:
+            self.asked = None            # 다음 확인 때 다시 묻게
+            self.tell("명령을 보내지 못했어요. 잠시 뒤 다시 물어볼게요.", error=True)
 
     def tell(self, text, error=False):
         self.msg.set_text(text)

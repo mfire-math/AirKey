@@ -240,6 +240,7 @@ class Bridge:
         self.screen = Backlight()
         print(f"화면 밝기 장치: {self.screen.path or '없음'}", flush=True)
         self.remote = False
+        self.remote_addr = None  # 조작을 시작한 기기 — 다른 기기가 붙으면 돌아옴
         self.toggle = False      # 터미널 r — 입력 스레드에서 처리하려고 표시만
         self.on_tick = lambda: None
         self.inputs = {}         # 장치 경로 → Input
@@ -258,13 +259,20 @@ class Bridge:
         self.scan()
         print(", ".join(f"{n} = {sc.text(k)}" for k, n in sc.key_map(self.cfg).items()) + ". 지금은 로컬", flush=True)
 
-    def set_remote(self, on, why=""):
-        """why=None 이면 알리지 않음(기기를 바꾸는 중)."""
+    def set_remote(self, on, why="", addr=None):
+        """why=None 이면 알리지 않음(기기를 바꾸는 중). addr=고른 기기(그사이 다른 기기가 붙었으면 넘어가지 않음)"""
         if on == self.remote:
             return
         if on:
             if not self.link.connected() and not self.link.reconnect():
                 self.say("연결된 기기가 없어요 — 그 기기의 블루투스가 켜져 있는지 확인하세요")
+                return
+            peer = self.link.peer
+            if addr and (peer or "").upper() != addr.upper():
+                self.say("그사이 다른 기기가 연결됐어요 — 다시 골라 주세요")
+                return
+            if not peer or self.link.hosts.label_of(peer) is None:      # 확인 전인 새 기기에는 입력을 보내지 않음
+                self.say("등록을 마친 기기만 조작할 수 있어요 — 설정판에서 확인해 주세요")
                 return
             if not self._wait_released():
                 self.say("눌려 있는 키나 버튼이 있어요 — 모두 떼고 다시 해 주세요")
@@ -278,6 +286,7 @@ class Bridge:
             except OSError:
                 pass
         self.remote = on
+        self.remote_addr = self.link.expect = peer if on else None
         if on:
             self._drain()
             label = self.link.hosts.label_of(self.link.peer)
@@ -375,7 +384,7 @@ class Bridge:
             self._drain()
             self.say(f"'{label}' 연결 실패 — 그 기기의 블루투스가 켜져 있는지 확인하세요")
             return
-        self.set_remote(True)
+        self.set_remote(True, addr=addr)
 
     def _release_all(self):
         self.kbd.reset()
@@ -482,7 +491,7 @@ class Bridge:
     def _step(self):
         if time.monotonic() >= self.next_scan:
             self.scan()
-        if self.remote and not self.link.connected():
+        if self.remote and not self.link.is_peer(self.remote_addr or ""):     # 끊겼거나 그사이 다른 기기가 붙음
             self.set_remote(False, "연결 끊김")
         self._load_cfg()
         self._check_cmd_file()
@@ -532,6 +541,8 @@ class Bridge:
         elif cmd == "cancel":
             self.link.end_pairing()
         what, _, name = cmd.partition(":")
+        if what in ("approve", "reject") and name.isdigit():
+            (self.link.approve if what == "approve" else self.link.reject)(ask=int(name))
         if what == "forget":
             self.link.forget(name)
         elif what in ("use", "pair"):

@@ -349,6 +349,55 @@ class T2(unittest.TestCase):
         b._wait_released = lambda: ib.Bridge._wait_released(b, 0.05)
         b.set_remote(True)
         self.assertEqual((b.remote, dev.grabbed), (False, False))                  # 버튼을 누른 채로는 넘어가지 않음
+        b, dev, log = made()
+        b.link.peer = "AA:BB:CC:DD:EE:09"                                           # 등록 확인 전인 새 기기
+        b.set_remote(True)
+        self.assertEqual((b.remote, dev.grabbed), (False, False))                  # 확인 전에는 입력을 안 보냄
+        b, dev, log = made()
+        b.set_remote(True)
+        self.assertEqual(b.remote_addr, M3)                                         # 다른 기기가 붙었는지 볼 기준
+
+    def test_pairing_needs_confirm(self):
+        """등록 중 연결된 새 기기는 설정판에서 '예'를 눌러야 등록(근처 다른 기기 끼어들기 방지)"""
+        if "dbus" not in sys.modules:
+            try:
+                import dbus  # noqa: F401
+            except ImportError:                                                    # 맥에서 시험할 때는 가짜로
+                fake = types.ModuleType("dbus"); fake.service = types.ModuleType("dbus.service")
+                fake.service.Object = object; fake.service.method = lambda *a, **k: (lambda f: f)
+                fake.mainloop = types.ModuleType("dbus.mainloop"); fake.mainloop.glib = types.ModuleType("dbus.mainloop.glib")
+                gi = types.ModuleType("gi"); gi.repository = types.ModuleType("gi.repository"); gi.repository.GLib = None
+                sys.modules.update({"dbus": fake, "dbus.service": fake.service, "dbus.mainloop": fake.mainloop,
+                                    "dbus.mainloop.glib": fake.mainloop.glib, "gi": gi, "gi.repository": gi.repository})
+        import bt_hid_server as bs
+        A, done = "AA:BB:CC:DD:EE:09", []
+        bs.announce = done.append; bs.host_name = lambda a: "남의 폰"
+        hosts = types.SimpleNamespace(added={}, label_of=lambda a: None, add=lambda l, a: hosts.added.update({l: a}))
+        sock = lambda: types.SimpleNamespace(setsockopt=lambda *a: None, shutdown=lambda *a: None, close=lambda: None)
+        def link():
+            k = bs.HidLink(hosts)
+            k.unpair = lambda a: done.append("지움 " + a)
+            k.ctrl_loop = k.intr_loop = lambda s: None
+            k.pair_label, k.pair_until = "아이패드", bs.time.monotonic() + 60
+            k._attach(sock(), sock(), A)
+            return k
+        k = link()
+        self.assertEqual((k.pending[:2], hosts.added, k.pair_label), ((A, "남의 폰"), {}, "아이패드"))     # 아직 등록 안 함
+        k.approve(k.asks + 1)                                                       # 다른 요청 번호(그사이 바뀐 기기)
+        self.assertEqual(hosts.added, {})
+        k.approve(k.asks)
+        self.assertEqual((k.pending, hosts.added, k.pair_label, k.peer_name), (None, {"아이패드": A}, None, "아이패드"))
+        hosts.added.clear(); k = link(); k.reject(ask=k.asks)
+        self.assertEqual((k.pending, k.peer, hosts.added, k.pair_label), (None, None, {}, "아이패드"))  # 끊고, 다시 기다림
+        self.assertIn("지움 " + A, done)
+        done.clear(); k = link(); k.end_pairing()                                   # 확인 없이 그만두거나 시간이 지남
+        self.assertEqual((k.pending, k.peer, hosts.added), (None, None, {})); self.assertIn("지움 " + A, done)
+        k = link(); k.peer = None; done.clear(); k.approve(k.asks)                                      # 그사이 끊김
+        self.assertEqual((k.pending, hosts.added), (None, {})); self.assertIn("지움 " + A, done)     # 끊긴 기기 페어링도 지움
+        k = link(); k.expect = "AA:BB:CC:DD:EE:01"
+        self.assertFalse(k.send(b"x"))                                             # 조작하던 기기가 아니면 안 보냄
+        k.pair_label = k.pending = None; done.clear(); k._attach(sock(), sock(), A)  # 이름 찾는 사이 등록을 그만둠
+        self.assertEqual((k.peer, k.pending), (None, None)); self.assertIn("지움 " + A, done)
 
     def test_drain_resting_finger_cfg(self):
         import tempfile, shortcuts as sc
@@ -377,7 +426,8 @@ class T2(unittest.TestCase):
         b.cmd_file, b.cmd_uid, b.remote = os.path.join(d, "cmd"), os.getuid(), False
         b.cfg = {"local": "KEY_GRAVE", "devices": [{"name": "M3", "os": "mac", "key": "KEY_1"}]}
         b.use, b.say = done.append, lambda m: done.append("안내")
-        b.link = types.SimpleNamespace(start_pairing=lambda n: done.append("등록 " + n), end_pairing=lambda: done.append("취소"), forget=lambda n: done.append("삭제 " + n))
+        b.link = types.SimpleNamespace(start_pairing=lambda n: done.append("등록 " + n), end_pairing=lambda: done.append("취소"), forget=lambda n: done.append("삭제 " + n),
+                                       approve=lambda ask: done.append(f"승인 {ask}"), reject=lambda ask: done.append(f"거절 {ask}"))
         def run(data=None, make=None):
             if make: make()
             else:
@@ -386,6 +436,7 @@ class T2(unittest.TestCase):
             self.assertFalse(os.path.lexists(b.cmd_file)); return r
         self.assertEqual(run(b"use:M3"), ["M3"]); self.assertEqual(run(b"pair:M3"), ["등록 M3"])
         self.assertEqual(run(b"cancel"), ["취소"]); self.assertEqual(run("use:없음".encode()), ["안내"])
+        self.assertEqual(run(b"approve:3"), ["승인 3"]); self.assertEqual(run(b"reject:4"), ["거절 4"]); self.assertEqual(run(b"approve"), [])
         self.assertEqual(run(b"\xff\xfe"), [])                                     # 깨진 글자
         self.assertEqual(run(make=lambda: os.symlink(secret, b.cmd_file)), [])     # 링크는 따라가지 않음
         self.assertEqual(run(make=lambda: os.mkfifo(b.cmd_file)), [])              # 파이프에 멈추지 않음

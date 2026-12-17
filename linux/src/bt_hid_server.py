@@ -144,7 +144,7 @@ class Agent(dbus.service.Object):
     def RequestConfirmation(self, device, passkey):
         if not self._allowed(device):
             raise dbus.DBusException("org.bluez.Error.Rejected", "대상 아님")
-        if self.noio:            # 서비스로 돌 때는 물어볼 터미널이 없음 — 등록 3분 안(또는 등록된 기기)이면 승인
+        if self.noio:            # 서비스로 돌 때는 물어볼 터미널이 없음 — 등록 3분 안(또는 등록된 기기)이면 승인, 새 기기는 연결된 뒤 설정판에서 확인
             return
         ans = ask(f"\n>>> 맥 화면 숫자가 {passkey:06d} 와 같으면 y: ").lower()
         if ans != "y":
@@ -226,7 +226,8 @@ class State:
         link.expire_pairing()
         peer = link.hosts.label_of(link.peer) if link.peer else None
         now = {"registered": link.hosts.names(), "connected": peer, "active": peer if self.bridge.remote else None,
-               "pairing": link.pair_label, "left": link.pair_left(), "n": LAST["n"], "message": LAST["text"]}
+               "pairing": link.pair_label, "left": link.pair_left(), "n": LAST["n"], "message": LAST["text"],
+               "confirm": {"label": link.pair_label, "who": link.pending[1], "id": link.pending[2]} if link.pending and link.pair_label else None}
         if now == self.last:
             return
         try:
@@ -270,6 +271,9 @@ class HidLink:
         self.hosts = hosts
         self.pair_label = None
         self.pair_until = 0.0
+        self.pending = None     # 등록 중 연결된 새 기기 (주소, 이름, 번호) — 설정판에서 '예'를 눌러야 등록
+        self.asks = 0           # 확인 요청 번호(창을 띄운 사이 다른 기기로 바뀌어도 엉뚱한 기기를 승인하지 않게)
+        self.expect = None      # 조작 중인 기기 주소 — 그사이 다른 기기가 붙으면 그쪽엔 보내지 않음
         self.only = None        # 기기를 바꾸거나 등록을 준비하는 동안 받을 주소(""=아무도 안 받음, None=평소대로)
         self.on_discoverable = None   # main 에서 넣어 줌
         self.on_fatal = lambda: os._exit(1)
@@ -314,8 +318,36 @@ class HidLink:
 
     def end_pairing(self):
         self.pair_label, self.pair_until = None, 0.0
+        if self.pending:            # 확인받지 못한 기기는 끊고 페어링도 지움
+            self.reject(quiet=True)
         if self.on_discoverable:
             self.on_discoverable(False)
+
+    def approve(self, ask):
+        """설정판에서 '예': 물어본 그 기기(ask=요청 번호)를 등록"""
+        p, label = self.pending, self.pair_label
+        if not p or p[2] != ask or not label or not self.pairing_open():
+            return
+        if not self.is_peer(p[0]):
+            self.reject(quiet=True)
+            announce("그사이 연결이 끊겼어요 — 그 기기에서 다시 연결해 주세요")
+            return
+        self.pending = None
+        self.hosts.add(label, p[0])
+        self.peer_name, self.last = label, p[0]
+        self.end_pairing()
+        announce(f"📝 '{label}' 등록 완료")
+
+    def reject(self, quiet=False, ask=None):
+        """설정판에서 '아니요'(또는 등록을 그만둠): 끊고 페어링 정보를 지운다"""
+        if not self.pending or ask is not None and self.pending[2] != ask:
+            return
+        p, self.pending = self.pending, None
+        if self.is_peer(p[0]):
+            self.disconnect()
+        self.unpair(p[0])
+        if not quiet:
+            announce(f"'{p[1]}' 연결을 거절했어요 — 등록할 기기에서 다시 연결해 주세요")
 
     def forget(self, label):
         if self.pair_label == label:
@@ -404,18 +436,32 @@ class HidLink:
         i.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 2, 0))   # 상대가 안 받으면 2초 뒤 끊고 에어로(잠긴 채 멈추지 않게)
         with self.lock:
             old = (self.intr, self.ctrl)
-            self.ctrl, self.intr, self.peer, self.last = c, i, addr, addr
+            self.ctrl, self.intr, self.peer = c, i, addr
+            if self.hosts.label_of(addr) is not None:
+                self.last = addr         # 다시 연결할 기기는 등록된 것만
             self.peer_name = self.hosts.label_of(addr) or addr
         close_socks(*old)
         label = self.hosts.label_of(addr)
-        wanted = self.pair_label         # 만료 처리가 다른 스레드라 한 번만 읽음
-        if wanted and self.pairing_open() and label in (None, wanted):     # '다시 등록'이면 같은 이름으로 들어옴
-            label = wanted
-            self.hosts.add(label, addr)
-            self.end_pairing()
-            announce(f"📝 '{label}' 등록 완료")
-        self.peer_name = label or host_name(addr)
-        announce(f"✅ 연결됨: {self.peer_name}")
+        name = label or host_name(addr)
+        label = self.hosts.label_of(addr)    # 이름을 찾는 사이 등록됐을 수 있음
+        self.peer_name = label or name
+        wanted = self.pair_label         # 만료 처리가 다른 스레드라 한 번만 읽음(이름 찾기가 오래 걸릴 수 있어 그 뒤에)
+        if label is None and wanted and self.pairing_open():     # 새 기기는 설정판에서 확인받은 뒤에 등록(근처 다른 기기가 끼어들지 않게)
+            old = self.pending
+            self.asks += 1
+            self.pending = (addr, name, self.asks)               # 먼저 바꿔 둬야 그사이 그만두면 end_pairing 이 이 기기도 정리
+            if old and old[0].upper() != addr.upper():
+                self.unpair(old[0])                              # 확인 전에 끊긴 앞 기기의 페어링은 지움
+            announce(f"❓ '{name}' 연결됨 — 설정판에서 '{wanted}'(으)로 등록할지 확인하세요")
+        elif label is None:                                       # 그사이 등록을 그만둠 → 등록 안 된 이 연결만 끊음(그사이 붙은 다른 연결은 그대로)
+            with self.lock:
+                if self.intr is i:
+                    self.ctrl = self.intr = self.peer = None
+            close_socks(i, c)
+            self.unpair(addr)
+            return
+        else:
+            announce(f"✅ 연결됨: {name}")
         threading.Thread(target=self.ctrl_loop, args=(c,), daemon=True).start()
         threading.Thread(target=self.intr_loop, args=(i,), daemon=True).start()
 
@@ -536,7 +582,7 @@ class HidLink:
 
     def send(self, report):
         sock = self.intr             # 잠금 밖에서 보내야 막혀 있을 때도 끊김 정리가 바로 됨
-        if not sock:
+        if not sock or self.expect and not self.is_peer(self.expect):
             return False
         try:
             sock.send(report)
