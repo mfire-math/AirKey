@@ -51,3 +51,7 @@ sudo bash AirKey/linux/scripts/uninstall.sh
 ## 개인정보
 
 누른 키와 복사한 글을 저장하거나 인터넷으로 보내지 않습니다.
+
+## 라이선스
+
+이 `linux` 폴더는 [MIT 라이선스](LICENSE)입니다. 저작권 표시와 라이선스 글을 남기면 자유롭게 쓰고, 고치고, 나눌 수 있습니다.
