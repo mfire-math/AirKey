@@ -394,6 +394,14 @@ class T2(unittest.TestCase):
         self.assertEqual((k.pending, k.peer, hosts.added), (None, None, {})); self.assertIn("지움 " + A, done)
         k = link(); k.peer = None; done.clear(); k.approve(k.asks)                                      # 그사이 끊김
         self.assertEqual((k.pending, hosts.added), (None, {})); self.assertIn("지움 " + A, done)     # 끊긴 기기 페어링도 지움
+        k = link(); k.pending = k.pair_label = None                                 # 등록된 기기를 쓰는 중이라고 침
+        cut = []; k.unlink = cut.append; k.reconnect = lambda a: True; nap, bs.time.sleep = bs.time.sleep, lambda t: None
+        try:
+            k.switch_to("AA:BB:CC:DD:EE:01")
+        finally:
+            bs.time.sleep = nap
+        self.assertEqual(cut, [A])                                                   # 앞 기기는 블루투스 연결까지 끊음
+        k.peer = "AA:BB:CC:DD:EE:01"; k.switch_to("AA:BB:CC:DD:EE:01"); self.assertEqual(cut, [A])     # 같은 기기면 그대로
         k = link(); k.expect = "AA:BB:CC:DD:EE:01"
         self.assertFalse(k.send(b"x"))                                             # 조작하던 기기가 아니면 안 보냄
         k.pair_label = k.pending = None; done.clear(); k._attach(sock(), sock(), A)  # 이름 찾는 사이 등록을 그만둠

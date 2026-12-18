@@ -32,6 +32,7 @@ import hid_descriptor as hd  # noqa: E402
 import hid_keys as hk  # noqa: E402
 from input_bridge import Bridge  # noqa: E402
 from hosts import Hosts  # noqa: E402
+from version import VERSION  # noqa: E402
 
 BUS = "org.bluez"
 PROFILE_PATH = "/kr/mfire/airhid/profile"
@@ -377,6 +378,14 @@ class HidLink:
             say("남은 블루투스 연결을 못 끊음")
 
     @staticmethod
+    def unlink(addr):
+        try:
+            if subprocess.run(["bluetoothctl", "disconnect", addr], capture_output=True, timeout=5).returncode:
+                say("앞 기기의 블루투스 연결은 못 끊음")
+        except (OSError, subprocess.TimeoutExpired):
+            say("앞 기기의 블루투스 연결은 못 끊음")
+
+    @staticmethod
     def unpair(addr):
         try:
             subprocess.run(["bluetoothctl", "remove", addr], capture_output=True, timeout=5)
@@ -400,7 +409,10 @@ class HidLink:
             return True
         self.only = addr.upper()     # 방금 끊은 기기가 그사이 다시 붙지 않게
         try:
+            old = self.peer
             self.disconnect()
+            if old and old.upper() != addr.upper():
+                self.unlink(old)     # 블루투스 연결까지 끊음 — 두 기기에 동시에 딸려 있으면 시간을 나눠 써서 커서가 튐(12-18 M3 실측)
             time.sleep(0.5)
             return self.is_peer(addr) or self.reconnect(addr) or self.is_peer(addr)     # 그사이 상대가 먼저 붙었으면 그대로 씀
         finally:
@@ -642,6 +654,7 @@ def main():
     user = os.environ.get("SUDO_USER") or "root"
     pw = pwd.getpwnam(user)
     hosts = Hosts(HOSTS_FILE, os.path.join(pw.pw_dir, ".config", "air-hid", "hosts.json"), pw.pw_uid)
+    say(f"에어키 리눅스판 {VERSION} 시작")
     say(f"등록된 기기: {', '.join(hosts.names()) or '없음'}")
     link = HidLink(hosts)
     link.listen()

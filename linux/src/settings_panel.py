@@ -10,6 +10,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
 import shortcuts as sc  # noqa: E402
+from version import VERSION  # noqa: E402
 
 HOME = os.path.expanduser("~")
 HINT = "기기를 고르면 이 키보드와 트랙패드로 조작해요."
@@ -59,7 +60,7 @@ def update_icons():
 
 class Panel(Gtk.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="에어 키보드")
+        super().__init__(application=app, title=f"에어 키보드 {VERSION}")
         self.set_default_size(860, 680)      # 11인치 에어(1366×768)에 들어가고 이름 12자가 한 줄에 보이는 크기
         self.path = sc.path_for(HOME)
         self.cfg = sc.load(self.path)
