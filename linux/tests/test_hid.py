@@ -415,7 +415,7 @@ class T2(unittest.TestCase):
         dev = types.SimpleNamespace(read=lambda: left.pop(0), active_keys=lambda: [0x14a, 0x145, 0x110])
         b.inputs = {"p": types.SimpleNamespace(dev=dev, pointer=pad, keys=False)}
         b.held, b.pending, b.remote, b.kbd = set(), None, True, ib.Keyboard()
-        b.link = types.SimpleNamespace(send=sent.append)
+        b.link = types.SimpleNamespace(send=sent.append, peer="AA", hosts=types.SimpleNamespace(label_of={"AA": "M3"}.get))
         b._drain(); self.assertEqual(left, [])                                     # 빌 때까지 읽음
         b._event(b.inputs["p"], Ev(0, 3, 0))
         self.assertEqual(pad.down, {0x14a, 0x145})                                 # 얹어 둔 손가락은 그대로 이어짐
@@ -423,6 +423,36 @@ class T2(unittest.TestCase):
         b._load_cfg(); self.assertEqual(b.cfg, sc.defaults())
         new = {"local": "KEY_GRAVE", "devices": [{"name": "M3", "os": "mac", "key": "KEY_1"}]}
         sc.save(b.keys_file, new); b._load_cfg(); self.assertEqual(b.cfg, new)
+        new["devices"][0]["corner"] = 1
+        sc.save(b.keys_file, new); b._load_cfg(); self.assertEqual(b.push.corner, 1)      # 조작 중에 모서리를 바꾸면 바로
+        new["devices"][0].update(corner=4, speed=75, scroll_reverse=True)
+        sc.save(b.keys_file, new); b._load_cfg()
+        self.assertEqual((b.push.corner, b.tune.pace.percent, b.tune.sign), (5, 75, -1))       # 왼쪽 변으로 넘어왔으면 오른쪽으로 밀어 돌아옴, 속도도 바로
+        del new["devices"][0]["corner"]
+        sc.save(b.keys_file, new); b._load_cfg(); self.assertIsNone(b.push)
+        told = []
+        rfd, wfd = os.pipe(); os.set_blocking(rfd, False)
+        b.watcher, b.watch_zones = types.SimpleNamespace(poll=lambda: None, stdout=types.SimpleNamespace(fileno=lambda: rfd)), None
+        b._tell_watcher = told.append
+        b.cfg = {"local": "KEY_GRAVE", "devices": [{"name": "M3", "os": "mac", "key": "KEY_1", "corner": 6}, {"name": "x", "os": "mac", "key": "KEY_2", "corner": 2}]}
+        b.link.hosts.addr = {"M3": "AA"}.get
+        b._corners(); b._corners()
+        self.assertEqual(told, [b"zones 6\n"])                                               # 등록된 기기 자리만, 바뀔 때만 알림
+        b.link.hosts.addr = {"M3": "AA", "x": "BB"}.get
+        b._corners(); self.assertEqual(told[-1], b"zones 6 2\n")
+        os.write(wfd, b"6\n")
+        b.link.hosts.addr = {}.get
+        b._corners(); self.assertEqual(told[-1], b"zones \n")                               # 등록 기기가 없어지면 빈 목록도 알림
+        self.assertRaises(BlockingIOError, os.read, rfd, 8)                                  # 옛 설정으로 센 신호는 버림
+        self.assertGreater(b.corner_quiet, ib.time.monotonic())                               # 곧 올 옛 신호도 잠깐 무시
+        b.cfg = dict(b.cfg); n = len(told); b._corners(); self.assertEqual(len(told), n + 1)  # 자리 목록이 같아도 설정이 바뀌면 다시 알림
+        os.close(rfd); os.close(wfd)
+        hit = []
+        b.remote, b.use = False, hit.append
+        def changed():
+            b.cfg = dict(b.cfg)
+        b._load_cfg = changed
+        b._corner_hit(6); self.assertEqual(hit, [])                                         # 그사이 설정이 바뀌었으면 옛 신호는 버림
 
     def test_command_file(self):
         import tempfile, shortcuts as sc
@@ -448,6 +478,298 @@ class T2(unittest.TestCase):
         self.assertEqual(run(b"\xff\xfe"), [])                                     # 깨진 글자
         self.assertEqual(run(make=lambda: os.symlink(secret, b.cmd_file)), [])     # 링크는 따라가지 않음
         self.assertEqual(run(make=lambda: os.mkfifo(b.cmd_file)), [])              # 파이프에 멈추지 않음
+
+    def test_corner_rules(self):
+        """윈도우판 AirKeyCheck 의 모서리 시험과 같은 경우"""
+        import corner as cn
+        two = [(0, 0, 1920, 1080), (1920, 0, 1280, 720)]
+        h = lambda x, y, s=two: cn.hit(s, x, y, cn.Watch.REACH)
+        self.assertEqual([h(0, 0), h(1919, 0), h(1920, 0), h(3199, 0)], [0, None, None, 1])     # 맨 왼쪽의 왼쪽 위, 맨 오른쪽의 오른쪽 위만
+        self.assertEqual([h(0, 1079), h(1919, 1079), h(3199, 719), h(1920, 719)], [2, None, 3, None])
+        self.assertEqual([h(2, 2), h(3, 0), h(900, 0)], [0, None, None])
+        self.assertEqual(h(-1280, -200, [(-1280, -200, 1280, 720)] + two), 0)                    # 음수 자리
+        self.assertIsNone(h(1920, -300, [(1920, -300, 1920, 1080), (0, 0, 1920, 1080)]))
+        self.assertIsNone(h(0, 0, [(0, 0, 1920, 1080), (0, -1080, 1920, 1080)]))                 # 위아래면 위 모니터만
+        self.assertIsNone(h(0, 0, []))
+
+        w = cn.Watch()
+        st = lambda x, y, t, busy=False: w.step(two, x, y, busy, t)
+        self.assertEqual([st(0, 0, 0), st(0, 0, 9000)], [None, None])                          # 켰을 때 이미 모서리면 안 넘어감
+        st(500, 500, 9100)
+        def hold(f, t0, ms):                                                                    # 0.1초마다 보며 머묾 → 처음 넘어간 값
+            r = None
+            for t in range(t0, t0 + ms + 1, 100):
+                r = r if r is not None else f(t)
+            return r
+        at = lambda x, y, busy=False: (lambda t: st(x, y, t, busy))
+        self.assertEqual([hold(at(0, 0), 9200, 1100), st(0, 0, 10400)], [None, 0])                # 1.2초 머물면
+        self.assertEqual([st(0, 0, 10500), hold(at(0, 0), 20000, 1500), st(100, 100, 21600), hold(at(0, 0), 21700, 1500)], [None] * 4)   # 떨어지기 전엔 다시 안 넘어감
+        st(500, 500, 30100); st(0, 0, 30200); st(50, 0, 30300); st(0, 0, 30400)
+        self.assertEqual([hold(at(0, 0), 30500, 1000), st(0, 0, 31600)], [None, 0])               # 스치면 처음부터
+        st(500, 500, 32000); st(0, 0, 32100, True)
+        self.assertEqual([hold(at(0, 0, True), 32200, 1500), st(0, 0, 33800), hold(at(0, 0), 33900, 1000), st(0, 0, 35000)], [None, None, None, 0])   # 끄는 중엔 안 넘어감
+        st(500, 500, 40000)
+        self.assertEqual([st(0, 0, 40100), hold(at(0, 0), 40200, 700), st(0, 0, 41500), hold(at(0, 0), 41600, 1000), st(0, 0, 42700)], [None] * 4 + [0])   # 한동안 못 봤으면 처음부터
+
+        clock = [1000]
+        def push(q, dx, dy, n, busy=False):
+            hit = -1
+            for i in range(1, n + 1):
+                clock[0] += 10
+                if q.move(dx, dy, busy, clock[0]) and hit < 0:
+                    hit = i
+            return hit
+        q = cn.Push(0)
+        self.assertEqual(push(q, -20, -20, 90), -1)                     # 넘어온 직후 관성으로는 안 돌아옴
+        self.assertGreater(push(q, -20, -20, 60), 0)                    # 끝까지 가서 더 밀면
+        self.assertEqual(push(q, -20, -20, 100), -1)                    # 한 번만
+        q = cn.Push(0)
+        self.assertEqual(push(q, -20, 0, 500), -1)                      # 한 축만 밀면 안 돌아옴
+        self.assertGreater(push(q, 0, -20, 500), 0)
+        q = cn.Push(0)
+        push(q, -20, -20, 100); push(q, 20, 20, 10)
+        self.assertEqual(push(q, -20, -20, 15), -1)                     # 떨어졌다 다시 닿기만 하면 안 돌아옴
+        q = cn.Push(0)
+        push(q, -20, -20, 105); clock[0] += 1000
+        self.assertEqual(push(q, -20, -20, 10), -1)                     # 쉬었다 밀면 처음부터
+        q = cn.Push(0)
+        push(q, -20, -20, 100)
+        shaken = False
+        for _ in range(200):
+            clock[0] += 10; shaken |= q.move(20, 0, False, clock[0])
+            clock[0] += 10; shaken |= q.move(-20, 0, False, clock[0])
+        self.assertFalse(shaken)                                         # 흔들기만 하면 안 돌아옴
+        self.assertGreater(push(q, -20, -20, 45), 0)
+        q = cn.Push(0)
+        push(q, -20, -20, 130); q.restart()
+        self.assertEqual([push(q, -20, -20, 10), push(q, -20, -20, 30) > 0], [-1, True])   # 키를 누르면 처음부터
+        self.assertEqual(push(cn.Push(0), -20, -20, 500, True), -1)    # 끄는 중엔 안 돌아옴
+        self.assertEqual(push(cn.Push(3), -20, -20, 500), -1)
+        self.assertGreater(push(cn.Push(3), 20, 20, 500), 0)
+
+    def test_edge_rules(self):
+        """윈도우판 AirKeyCheck 의 가장자리·속도 시험과 같은 경우"""
+        import corner as cn
+        two = [(0, 0, 1920, 1080), (1920, 0, 1280, 720)]
+        e = lambda x, y, *zones: cn.hit(two, x, y, cn.Watch.REACH, zones)
+        self.assertEqual((e(0, 500, 4), e(1, 1079, 4), e(1920, 500, 4), e(3, 500, 4)), (4, 4, None, None))     # 왼쪽 변은 맨 왼쪽 모니터, 2화소까지
+        self.assertEqual((e(3199, 700, 5), e(3199, 800, 5), e(1919, 900, 5)), (5, None, None))                 # 오른쪽 변은 맨 오른쪽 모니터 안에서만
+        self.assertEqual((e(100, 0, 6), e(2500, 0, 6), e(100, 1079, 7), e(2500, 719, 7)), (6, 6, 7, None))     # 위는 둘 다, 아래는 더 내려간 모니터만
+        self.assertEqual((e(0, 0, 4, 6), e(0, 0, 6, 4), e(0, 0, 0, 4), e(500, 500, 4, 5, 6, 7)), (4, 6, 0, None))   # 목록 앞의 것부터
+        self.assertEqual((cn.hit(two, 0, 0, 2), cn.hit(two, 0, 500, 2)), (0, None))                          # 목록이 없으면 네 모서리만
+        self.assertEqual([cn.clash(a, b) for a, b in ((4, 0), (4, 2), (4, 1), (4, 6), (6, 1), (7, 3), (0, 4), (5, 5), (0, 1))],
+                         [True, True, False, False, True, True, True, True, False])                          # 변과 그 위의 모서리는 함께 못 씀
+        self.assertEqual([cn.back(c) for c in range(8)], [0, 1, 2, 3, 5, 4, 7, 6])
+        self.assertEqual((cn.toward(0), cn.toward(5), cn.toward(6), cn.label(7), cn.label(3)), ("왼쪽 위로", "오른쪽으로", "위로", "아래 가장자리", "오른쪽 아래 모서리"))
+
+        w = cn.Watch()
+        st = lambda x, y, t: w.step(two, x, y, False, t, [4])
+        st(500, 500, 0)
+        hold = lambda f, t0, ms: next((r for t in range(t0, t0 + ms + 1, 100) if (r := f(t)) is not None), None)
+        self.assertEqual([hold(lambda t: st(0, 300 + t // 10, t), 100, 1100), st(0, 700, 1300)], [None, 4])   # 변을 따라 움직여도 변에 머물면
+        self.assertEqual([st(100, 700, 1400), st(0, 700, 1500), hold(lambda t: st(0, 700, t), 1600, 1500)], [None] * 3)   # 150화소 떨어지기 전엔 다시 안 넘어감
+
+        clock = [1000]
+        def push(q, dx, dy, n):
+            hit = -1
+            for i in range(1, n + 1):
+                clock[0] += 10
+                if q.move(dx, dy, False, clock[0]) and hit < 0:
+                    hit = i
+            return hit
+        q = cn.Push(cn.back(4))
+        self.assertEqual(push(q, 20, 0, 90), -1)                     # 왼쪽 변으로 넘어온 직후 관성으로는 안 돌아옴
+        self.assertGreater(push(q, 20, 0, 90), 0)                    # 오른쪽 끝까지 가서 더 밀면(위아래는 상관없음)
+        self.assertEqual(push(cn.Push(cn.back(4)), -20, 0, 500), -1)
+        q = cn.Push(cn.back(4))
+        self.assertEqual(push(q, 20, 0, 115), -1)
+        push(q, 0, 20, 100)
+        self.assertEqual(push(q, 20, 0, 10), -1)                     # 변을 따라 1초 움직인 것은 쉰 것
+        plain = push(cn.Push(cn.back(4)), 10, 0, 1000)
+        q, rel = cn.Push(cn.back(4)), -1
+        for i in range(1, 1001):
+            clock[0] += 10
+            if q.move(10, 0, False, clock[0], (20, 0)):
+                rel = i
+                break
+        self.assertEqual((rel * 10 >= 2000 - cn.Push.SLACK, rel < plain), (True, True))   # 느린 속도: 끝까지는 보낸 거리, 더 미는 것은 손 거리
+        q = cn.Push(cn.back(6))
+        self.assertEqual((push(q, 20, 0, 500), push(q, 0, 20, 200) > 0), (-1, True))    # 위로 넘어갔으면 아래로 밀어 돌아옴
+        q = cn.Push(cn.back(4)); push(q, 20, 0, 180)
+        self.assertTrue(q.done)
+        push(q, -20, 0, 5); self.assertFalse(q.done)                 # 끝에서 떨어지면 다시 셀 수 있음
+
+        p = cn.Pace(50)
+        self.assertEqual([p.scale(1, 0), p.scale(1, 0), p.scale(-1, 0), p.scale(-1, 0)], [(0, 0), (1, 0), (0, 0), (-1, 0)])
+        p = cn.Pace(150)
+        self.assertEqual([p.scale(1, 1), p.scale(1, 1), p.scale(10, -10)], [(1, 1), (2, 2), (15, -15)])
+        self.assertEqual(cn.Pace(100).scale(-3, 7), (-3, 7))
+        import shortcuts as sc
+        for sp in sc.SPEEDS:                                         # 끝에 닿은 뒤 더 민 손 거리는 속도와 상관없이 EXTRA
+            for big in (False, True):
+                pc, cp, t, hand, hit = cn.Pace(sp), cn.Push(cn.back(4)), 0, 0, False
+                reach = -(-(cn.Push.WIDE - cn.Push.SLACK) * 100 // sp)
+                if big:                                              # 끝 가까이에서 한 번에 크게 밀어도 넘친 만큼 셈
+                    for _ in range(reach - 20):
+                        t += 1; cp.move(pc.scale(1, 0)[0], 0, False, t, (1, 0)); hand += 1
+                    t += 1; hit = cp.move(pc.scale(101, 0)[0], 0, False, t, (101, 0)); hand += 101
+                while not hit and hand < 100000:
+                    t += 1; hit = cp.move(pc.scale(1, 0)[0], 0, False, t, (1, 0)); hand += 1
+                self.assertLessEqual(abs(hand - reach - cn.Push.EXTRA), 3, (sp, big, hand))
+
+    def test_tune_in_bridge(self):
+        """한 번 크게 움직인 것이 보고서 여러 개로 나뉘어도 돌아오기는 한 번에 셈, 트랙패드 스크롤 속도는 칸으로 자르기 전에"""
+        b = ib.Bridge.__new__(ib.Bridge)
+        mouse, sent, back, pushed = ib.Mouse(), [], [], []
+        b.inputs = {"m": ib.Input(types.SimpleNamespace(), False, mouse)}
+        b.held, b.pending, b.remote, b.kbd = set(), None, True, ib.Keyboard()
+        b.link = types.SimpleNamespace(send=sent.append)
+        b.set_remote = lambda on, why=None: back.append(why)
+        b.tune = ib.Tune(50)
+        b.push = types.SimpleNamespace(move=lambda *a: pushed.append(a) and False)
+        E = ib.E
+        for e in (Ev(E.EV_REL, E.REL_X, 400), Ev(E.EV_SYN, E.SYN_REPORT, 0)):
+            b._event(b.inputs["m"], e)
+        self.assertEqual((sum(ib.signed(r[3]) for r in sent), len(sent) > 1, len(pushed)), (200, True, 1))   # 400 → 50% 200, 보고서 여러 개
+        self.assertEqual((pushed[0][0], pushed[0][4]), (200, (400, 0)))                         # 보낸 거리 200, 손 거리 400 을 한 번에
+        pad = ib.Trackpad(Pad())
+        b.inputs = {"p": ib.Input(types.SimpleNamespace(), False, pad)}
+        b.tune = ib.Tune(100, 300, True)
+        b._event(b.inputs["p"], Ev(E.EV_SYN, E.SYN_REPORT, 0))
+        self.assertEqual(pad.boost, 3.0)
+        self.assertEqual(ib.Tune(100, 300, True).apply(bytes([0xA1, 2, 0, 0, 0, 2, 0]), 0, scroll=False)[0], [bytes([0xA1, 2, 0, 0, 0, 0xFE, 0])])   # 트랙패드 것은 방향만
+        b.remote = False; b._event(b.inputs["p"], Ev(E.EV_SYN, E.SYN_REPORT, 0))
+        self.assertEqual(pad.boost, 1.0)
+
+    def test_tune_and_options(self):
+        import shortcuts as sc
+        t = ib.Tune()
+        r = bytes([0xA1, 2, 0, 5, 0xFB, 1, 0])
+        self.assertEqual(t.apply(r, 1), ([bytes([0xA1, 2, 1, 5, 0xFB, 1, 0])], 5, -5))       # 100%면 버튼만 합침
+        t = ib.Tune(200, 50, True)
+        out, dx, dy = t.apply(bytes([0xA1, 2, 0, 100, 0, 1, 0]), 0)
+        self.assertEqual((dx, dy, [ib.signed(o[3]) for o in out], [ib.signed(o[5]) for o in out]), (200, 0, [127, 73], [0, 0]))   # 넘치면 나눠 보냄, 스크롤 반 칸은 모아 둠
+        out, _, _ = t.apply(bytes([0xA1, 2, 0, 0, 0, 1, 0]), 0)
+        self.assertEqual([ib.signed(o[5]) for o in out], [-1])                                 # 모인 반 칸 + 반 칸 = 한 칸, 반대 방향
+        t.apply(bytes([0xA1, 2, 0, 0, 0, 1, 0]), 0)
+        self.assertEqual(t.apply(bytes([0xA1, 2, 0, 0, 0, 0xFF, 0]), 0)[0], [])                # 방향이 바뀌면 남은 몫은 버림(반 칸만 → 안 보냄)
+        self.assertEqual(t.apply(bytes([0xA1, 2, 3, 0, 0, 0, 0]), 2)[0], [bytes([0xA1, 2, 2, 0, 0, 0, 0])])   # 버튼만 바뀐 것은 그대로
+        self.assertEqual(ib.Tune(100, 300).apply(bytes([0xA1, 2, 0, 0, 0, 0, 1]), 0)[0], [bytes([0xA1, 2, 0, 0, 0, 0, 3])])
+
+        dev = lambda n, k, **x: {"name": n, "os": "mac", "key": k, **x}
+        good = {"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", corner=4, speed=75, scroll_speed=300, scroll_reverse=True), dev("b", "KEY_2", corner=1)]}
+        self.assertTrue(sc.valid(good))
+        self.assertEqual((sc.tune_of(good["devices"][0]), sc.tune_of(good["devices"][1]), sc.tune_of(None)), ((75, 300, True), (100, 100, False), (100, 100, False)))
+        for a, b in ((4, 0), (1, 6), (5, 5)):                                                  # 변과 그 위 모서리, 같은 자리는 부딪힘
+            self.assertFalse(sc.valid({"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", corner=a), dev("b", "KEY_2", corner=b)]}), (a, b))
+        for bad in ({"speed": 60}, {"speed": True}, {"scroll_speed": 40}, {"scroll_reverse": 1}, {"pace": 100}):
+            self.assertFalse(sc.valid({"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", **bad)]}), bad)
+        self.assertEqual(sc.clashing(good, "b", 0)["name"], "a")
+        self.assertEqual((sc.clashing(good, "a", 5)["name"], sc.clashing(good, "a", 7)), ("b", None))   # 오른쪽 변은 오른쪽 위 모서리와 부딪힘
+
+    def test_corner_config_and_bridge(self):
+        import shortcuts as sc
+        dev = lambda n, k, **x: {"name": n, "os": "mac", "key": k, **x}
+        ok = {"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", corner=0), dev("b", "KEY_2", corner=1), dev("c", "KEY_3")]}
+        self.assertTrue(sc.valid(ok))
+        for bad in 8, -1, True, "1", None:
+            self.assertFalse(sc.valid({"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", corner=bad)]}), bad)
+        self.assertFalse(sc.valid({"local": "KEY_GRAVE", "devices": [dev("a", "KEY_1", corner=0), dev("b", "KEY_2", corner=0)]}))   # 겹침
+        self.assertEqual(sc.at_corner(ok, 1)["name"], "b")
+        self.assertIsNone(sc.at_corner(ok, 2))
+
+        b = ib.Bridge.__new__(ib.Bridge)
+        used = []
+        mouse = ib.Mouse()
+        b.inputs = {"m": ib.Input(types.SimpleNamespace(), False, mouse)}
+        b.held, b.pending, b.remote, b.cfg, b.kbd = set(), None, False, ok, ib.Keyboard()
+        b.link = types.SimpleNamespace(hosts=types.SimpleNamespace(addr={"a": "AA"}.get), send=lambda r: True, pending=None, pairing_open=lambda: False)
+        b.use = used.append
+        b._load_cfg = lambda: None
+        b._corner_hit(1)                       # 등록 안 된 기기
+        b.link.pending = ("BB", "새 기기", 1); b._corner_hit(0); b.link.pending = None      # 새 기기 확인 중에는 안 넘어감
+        b._corner_hit(2)                       # 그 모서리를 쓰는 기기 없음
+        b.held = {"KEY_A"}; b._corner_hit(0); b.held = set()
+        mouse.buttons = 1; b._corner_hit(0); mouse.buttons = 0
+        self.assertEqual(used, [])
+        b._corner_hit(0)
+        self.assertEqual(used, ["a"])
+
+        back = []
+        b.remote, b.push = True, ib.cn.Push(0)
+        b.set_remote = lambda on, why=None: back.append((on, why))
+        E = ib.E
+        move = lambda dx, dy, n: [b._event(b.inputs["m"], e) for _ in range(n)
+                                  for e in (Ev(E.EV_REL, E.REL_X, dx), Ev(E.EV_REL, E.REL_Y, dy), Ev(E.EV_SYN, E.SYN_REPORT, 0))]
+        move(-20, -20, 100)
+        b._event(b.inputs["m"], Ev(E.EV_KEY, E.BTN_LEFT, 1)); b._event(b.inputs["m"], Ev(E.EV_KEY, E.BTN_LEFT, 0))
+        move(-20, -20, 10)
+        self.assertEqual(back, [])             # 모서리에서 클릭한 뒤 조금 밀었다고 돌아오지 않음
+        move(-20, -20, 40)
+        self.assertEqual(back, [(False, "모서리")])
+
+        real, clock = ib.time, [1000.0]            # 스크롤만 해서는 미는 시간이 늘지 않음(가짜 시계)
+        ib.time = types.SimpleNamespace(monotonic=lambda: clock[0])
+        try:
+            step = lambda e: (clock.__setitem__(0, clock[0] + 0.01), b._event(b.inputs["m"], e))
+            def move(dx, dy, n):
+                for _ in range(n):
+                    for e in (Ev(E.EV_REL, E.REL_X, dx), Ev(E.EV_REL, E.REL_Y, dy), Ev(E.EV_SYN, E.SYN_REPORT, 0)):
+                        step(e)
+            probe = ib.cn.Push(0)
+            need = next(i for i in range(1, 500) if probe.move(-20, -20, False, i * 30))   # 돌아오기까지 몇 번
+            back.clear(); b.push = ib.cn.Push(0)
+            move(-20, -20, need - 2)
+            for _ in range(100):
+                step(Ev(E.EV_REL, E.REL_WHEEL, 1)); step(Ev(E.EV_SYN, E.SYN_REPORT, 0))
+            move(-20, -20, 2)
+            self.assertEqual(back, [])
+            move(-20, -20, 45)
+            self.assertEqual(back, [(False, "모서리")])
+        finally:
+            ib.time = real
+
+        b.push = ib.cn.Push(0); back.clear()        # 끄는 중에 신호가 빠져도 누른 버튼은 그대로
+        b.inputs["m"].dev.active_keys = lambda: [E.BTN_LEFT]
+        b._event(b.inputs["m"], Ev(E.EV_KEY, E.BTN_LEFT, 1))
+        b._event(b.inputs["m"], Ev(0, 3, 0))
+        self.assertEqual(mouse.buttons, 1)
+        move(-20, -20, 300)
+        self.assertEqual(back, [])
+        b._event(b.inputs["m"], Ev(E.EV_KEY, E.BTN_LEFT, 0))
+        b._corner_hit(0); self.assertEqual(used, ["a"])          # 조작 중엔 모서리 신호 무시
+        b.remote = False; b.corner_quiet = ib.time.monotonic() + 5
+        b._corner_hit(0); self.assertEqual(used, ["a"])          # 돌아온 직후 늦게 온 신호 무시
+        b.corner_quiet = 0.0
+        b._corner_hit(0); self.assertEqual(used, ["a", "a"])     # 그 뒤에는 넘어감
+
+        pad = ib.Trackpad(Pad())                      # 두 손가락 오른쪽 클릭 중 신호가 빠져도 오른쪽 그대로
+        b.inputs = {"p": ib.Input(types.SimpleNamespace(active_keys=lambda: [E.BTN_LEFT, E.BTN_TOOL_DOUBLETAP, E.BTN_TOUCH]), False, pad)}
+        pad.buttons = 0x02
+        b._event(b.inputs["p"], Ev(0, 3, 0))
+        self.assertEqual(pad.buttons, 0x02)
+
+    def test_corner_helper_pipe(self):
+        """도우미가 알린 번호는 쌓였으면 마지막 것만, 끄면 표준 입력을 닫아 스스로 끝남"""
+        import subprocess, time
+        b = ib.Bridge.__new__(ib.Bridge)
+        w = subprocess.Popen([sys.executable, "-c", "print(1); print(0, flush=True); import sys; sys.stdin.read()"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        os.set_blocking(w.stdout.fileno(), False)
+        b.watcher, b.watch_born, b.watch_wait = w, time.monotonic(), 5
+        hits = []
+        b._corner_hit = hits.append
+        time.sleep(0.5)
+        b._corner_read()
+        self.assertEqual(hits, [0])
+        b._tell_watcher(b"reset\n")
+        b._stop_watcher()
+        self.assertEqual((b.watcher, w.returncode), (None, 0))
+        self.assertEqual(b.watch_wait, 10)                  # 곧바로 끝나면 다시 띄우는 간격을 늘림
+        b.watcher = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        b._stop_watcher(quiet=True)
+        self.assertEqual((b.watch_wait, b.watch_next), (5, 0.0))    # 사용자가 끈 것은 실패로 세지 않음
+        b._corner_read(); b._tell_watcher(b"reset\n")      # 없을 때 불러도 괜찮음
 
     def test_trackpad_missing_axis(self):
         p = ib.Trackpad(Pad())
@@ -489,7 +811,8 @@ class T2(unittest.TestCase):
             if not os.path.exists(os.path.join(root, p)):
                 self.skipTest("리눅스판만 받은 폴더")
             with open(os.path.join(root, p), encoding="utf-8") as f:
-                self.assertIn(f'eportMapHex = "{hd.REPORT_MAP.hex()}"', f.read())
+                want = hd.REPORT_MAP
+                self.assertIn(f'eportMapHex = "{want.hex()}"', f.read())
 
 
 unittest.main()

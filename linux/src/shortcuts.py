@@ -3,6 +3,8 @@ import json
 import os
 import stat
 
+import corner as cn
+
 LOCAL = "에어로 돌아오기"
 PASTE = "복사한 글 넣기"      # 조작 중에만 Ctrl+Option+V(바꾸지 않음)
 PASTE_KEY = "KEY_V"
@@ -10,6 +12,11 @@ PASTE_TEXT = "Ctrl + Option + V"
 # 키 배치는 두 가지: mac=오른쪽 ⌘ 이 Ctrl+Space / windows=⌘ 이 Ctrl, 오른쪽 ⌘ 이 한/영
 LAYOUTS = {"mac": "맥 · 아이패드 · 아이폰", "windows": "윈도우 · 갤럭시"}
 NAME_MAX = 12
+# 기기별 선택 설정(넣은 기기만): corner=넘어가는 자리(corner.py 0~7), speed=커서 속도(%), scroll_speed=스크롤 속도(%), scroll_reverse=스크롤 반대로
+# 목록은 윈도우판 Settings.Speeds·ScrollSpeeds 와 같게
+SPEEDS = (50, 75, 100, 125, 150, 200)
+SCROLL_SPEEDS = (50, 75, 100, 150, 200, 300)
+OPTIONS = {"corner", "speed", "scroll_speed", "scroll_reverse"}
 
 
 def defaults():
@@ -39,13 +46,22 @@ def valid_name(name):
 
 
 def valid(cfg):
-    """이름·키 배치·키가 올바르고, 이름과 키가 서로 겹치지 않아야 한다."""
+    """이름·키 배치·키가 올바르고, 이름·키가 서로 겹치지 않고, 넘어가는 자리가 서로 부딪히지 않아야 한다(cn.clash)."""
     if not isinstance(cfg, dict) or set(cfg) != {"local", "devices"} or not isinstance(cfg["devices"], list):
         return False
     for d in cfg["devices"]:
-        if not (isinstance(d, dict) and set(d) == {"name", "os", "key"} and valid_name(d["name"])
+        if not (isinstance(d, dict) and set(d) - OPTIONS == {"name", "os", "key"} and valid_name(d["name"])
                 and d["name"] not in (LOCAL, PASTE) and isinstance(d["os"], str) and d["os"] in LAYOUTS):
             return False
+        if "corner" in d and not (type(d["corner"]) is int and 0 <= d["corner"] < cn.COUNT):
+            return False
+        if ("speed" in d and not (type(d["speed"]) is int and d["speed"] in SPEEDS)
+                or "scroll_speed" in d and not (type(d["scroll_speed"]) is int and d["scroll_speed"] in SCROLL_SPEEDS)
+                or "scroll_reverse" in d and type(d["scroll_reverse"]) is not bool):
+            return False
+    corners = [d["corner"] for d in cfg["devices"] if "corner" in d]
+    if any(cn.clash(a, b) for i, a in enumerate(corners) for b in corners[i + 1:]):
+        return False
     keys = [cfg["local"]] + [d["key"] for d in cfg["devices"]]
     names = [d["name"] for d in cfg["devices"]]
     return (all(isinstance(k, str) and k in ALLOWED for k in keys)
@@ -59,6 +75,22 @@ def key_map(cfg):
 
 def device(cfg, name):
     return next((d for d in cfg["devices"] if d["name"] == name), None)
+
+
+def at_corner(cfg, corner):
+    """그 자리를 쓰는 기기(없으면 None)"""
+    return next((d for d in cfg["devices"] if d.get("corner") == corner), None)
+
+
+def clashing(cfg, name, corner):
+    """name 말고 그 자리와 부딪히는 자리를 쓰는 기기(없으면 None)"""
+    return next((d for d in cfg["devices"] if d["name"] != name and "corner" in d and cn.clash(d["corner"], corner)), None)
+
+
+def tune_of(d):
+    """(커서 속도, 스크롤 속도, 스크롤 반대) — 없으면 100%·100%·원래 방향"""
+    d = d or {}
+    return d.get("speed", 100), d.get("scroll_speed", 100), d.get("scroll_reverse", False)
 
 
 def free_key(cfg):

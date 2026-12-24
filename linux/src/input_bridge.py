@@ -15,6 +15,7 @@ import evdev
 from evdev import ecodes as E
 
 import clip_type
+import corner as cn
 import keymap as km
 import shortcuts as sc
 from backlight import Backlight
@@ -22,6 +23,10 @@ from backlight import Backlight
 BUS_VIRTUAL = 0x06      # 프로그램이 만든 가짜 입력 장치(제외)
 CTRL = {"KEY_LEFTCTRL", "KEY_RIGHTCTRL"}
 ALT = {"KEY_LEFTALT", "KEY_RIGHTALT"}
+
+
+def signed(b):
+    return b - 256 if b > 127 else b
 
 
 def clamp(v):
@@ -107,6 +112,7 @@ class Trackpad:
         self.h = max(1, ax[E.ABS_Y].max - ax[E.ABS_Y].min)
         self.speed, self.scroll_speed = speed, scroll_speed
         self.sign = -1 if invert_scroll else 1
+        self.boost = 1.0             # 조작 중인 기기의 스크롤 속도(Bridge 가 정함)
         self.nx = self.ny = None     # 마지막 좌표. 커널은 바뀐 축만 알려 주므로 reset 에서 지우지 않음
         self.reset()
 
@@ -183,7 +189,7 @@ class Trackpad:
         return out
 
     def _scroll(self, dx, dy):
-        step = self.h / 40.0 / self.scroll_speed        # 패드 세로 전체 ≈ 40칸
+        step = self.h / 40.0 / self.scroll_speed / self.boost    # 패드 세로 전체 ≈ 40칸
         self.acc_v += dy / step
         self.acc_h += dx / step
         v, h = int(self.acc_v), int(self.acc_h)
@@ -232,7 +238,57 @@ class Mouse:
         return bytes([0xA1, 0x02, self.buttons, dx & 0xFF, dy & 0xFF, wheel & 0xFF, pan & 0xFF])
 
 
+class Tune:
+    """기기별 커서 속도·스크롤 속도·스크롤 반대(윈도우판 Hooks 의 Pace·ScrollRate·Reverse 와 같게). 보낼 마우스 보고서에 덧씌운다.
+    한 칸이 안 되는 스크롤 몫은 모아 두되, 방향이 바뀌면 버린다(윈도우판 Outbox.Same)."""
+
+    def __init__(self, speed=100, scroll=100, reverse=False):
+        self.pace = cn.Pace(speed)
+        self.k, self.sign = scroll / 100, -1 if reverse else 1
+        self.rw = self.rp = 0.0
+
+    def plain(self):
+        return self.pace.percent == 100 and self.k == 1 and self.sign == 1
+
+    def _roll(self, rest, v):
+        v *= self.sign
+        if rest and (rest > 0) != (v > 0):
+            rest = 0.0
+        rest += v * self.k
+        n = int(rest)
+        return n, rest - n
+
+    def apply(self, rep, held, scroll=True):
+        """(보낼 보고서들, 보낸 가로, 세로). 버튼만 바뀐 보고서는 그대로 하나.
+        scroll=False: 스크롤 속도는 이미 넣은 것(트랙패드는 칸으로 자르기 전에 Trackpad.boost 로) — 방향만 바꿈."""
+        dx, dy, w, p = (signed(b) for b in rep[3:7])
+        if self.plain():
+            return [rep[:2] + bytes([held]) + rep[3:]], dx, dy
+        if dx or dy:
+            dx, dy = self.pace.scale(dx, dy)
+        if not scroll:
+            w, p = w * self.sign, p * self.sign
+        if w and scroll:
+            w, self.rw = self._roll(self.rw, w)
+        if p and scroll:
+            p, self.rp = self._roll(self.rp, p)
+        left, out, moved = [dx, dy, w, p], [], any(rep[3:7])
+        if not moved:
+            return [rep[:2] + bytes([held]) + rep[3:]], 0, 0
+        while any(left):
+            part = [clamp(v) for v in left]
+            out.append(bytes([rep[0], rep[1], held] + [v & 0xFF for v in part]))
+            left = [v - q for v, q in zip(left, part)]
+        return out, dx, dy
+
+
 class Bridge:
+    tune = Tune()                # 조작 중인 기기의 속도(시험에서 __init__ 없이 만들어도 되게, 100%면 바꾸지 않음)
+    watch_zones = watch_cfg = None   # 도우미에 알린 볼 자리와 그때의 설정
+    push = watcher = None        # 아래 __init__ 설명 참고(시험에서 __init__ 없이 만들어도 되게)
+    remote = False
+    corner_quiet = 0.0           # 이때까지는 모서리 신호를 무시(돌아온 직후 늦게 온 옛 신호)
+
     def __init__(self, link, say, speed=1.0, scroll_speed=1.0, invert_scroll=False):
         self.link, self.say = link, say
         self.pad_opts = (speed, scroll_speed, invert_scroll)
@@ -253,6 +309,9 @@ class Bridge:
         self.cmd_file = os.path.join(pwd.getpwnam(user).pw_dir, ".air-hid-cmd")
         self.held = set()        # 전환 단축키 판단용(이름만, 기록 안 함)
         self.pending = None      # (할 일, 눌린 키들) — 단축키를 다 뗀 뒤 전환(눌린 채 독점하면 에어에 키가 눌린 채 남음)
+        self.push = None         # 조작 중인 기기에서 모서리로 길게 밀어 돌아오기(안 쓰면 None)
+        self.watcher, self.watch_next = None, 0.0    # 에어 커서가 모서리에 머무는지 보는 도우미(사용자 권한)
+        self.watch_wait, self.watch_born = 5, 0.0     # 화면에 로그인하기 전이면 곧 끝나므로 다시 띄우는 간격을 늘림
         self.keys_file = sc.path_for(pwd.getpwnam(user).pw_dir)
         self.cfg, self.cfg_sig = None, ()
         self._load_cfg()
@@ -293,12 +352,19 @@ class Bridge:
             dev = sc.device(sc.load(self.keys_file, self.cmd_uid), label)
             self._release_all()
             self.kbd.os = dev["os"] if dev else "mac"
+            self.push = cn.Push(cn.back(dev["corner"])) if dev and "corner" in dev else None
+            self.tune = Tune(*sc.tune_of(dev))
             self.screen.dim()
         else:
+            self.push = None
+            self._tell_watcher(b"reset\n")          # 모서리로 돌아왔을 때 바로 또 넘어가지 않게
+            self._corner_read(act=False)               # 이미 와 있던 옛 신호는 버림
+            self.corner_quiet = time.monotonic() + 0.5
             self.screen.restore()
         if why is not None:
             who = self.link.peer_name or "기기"
-            self.say((f"🟢 '{who}' 조작 중 — 돌아오기: {sc.text(self.cfg['local'])}, 복사한 글 넣기: {sc.PASTE_TEXT}" if on else "⚪ 에어로 돌아왔어요") + (f" ({why})" if why else ""))
+            back = sc.text(self.cfg["local"]) + (f" 또는 {cn.toward(self.push.corner)} 길게 밀기" if self.push else "")
+            self.say((f"🟢 '{who}' 조작 중 — 돌아오기: {back}, 복사한 글 넣기: {sc.PASTE_TEXT}" if on else "⚪ 에어로 돌아왔어요") + (f" ({why})" if why else ""))
 
     def _wait_released(self, limit=2.0):
         """키·버튼을 누른 채 독점하면 에어에 눌린 채 남으므로 다 뗄 때까지 잠깐 기다린다(트랙패드에 얹은 손가락은 괜찮음)."""
@@ -412,6 +478,95 @@ class Bridge:
             return sc.PASTE
         return sc.key_map(self.cfg).get(name)
 
+    # ---- 모서리
+
+    def _corners(self):
+        """모서리를 쓰는 기기가 있으면 도우미를 띄워 두고(죽으면 5초 뒤 다시), 없으면 끈다."""
+        want = any("corner" in d for d in self.cfg["devices"])
+        if self.watcher and self.watcher.poll() is not None:
+            self._stop_watcher()                        # 스스로 끝남(로그인 전 등)
+        elif self.watcher and not want:
+            self._stop_watcher(quiet=True)              # 모서리를 다 끔 — 실패가 아님
+        if want and not self.watcher and time.monotonic() >= self.watch_next:
+            try:
+                self.watcher = cn.start(self.user)
+                self.watch_born, self.watch_zones = time.monotonic(), None
+            except (OSError, KeyError, subprocess.SubprocessError) as e:
+                self._again(f"모서리 도우미를 못 띄움({type(e).__name__})")
+        zones = [d["corner"] for d in self.cfg["devices"] if "corner" in d and self.link.hosts.addr(d["name"])]   # 등록 안 된 기기 자리가 다른 자리를 가리지 않게
+        if self.watcher and (zones != self.watch_zones or self.cfg is not self.watch_cfg):   # 설정이 바뀔 때만 볼 자리를 다시 알림
+            self.watch_zones, self.watch_cfg = zones, self.cfg
+            self._tell_watcher(("zones " + " ".join(map(str, zones)) + "\n").encode())      # 도우미는 머문 시간을 처음부터 다시 셈
+            self._corner_read(act=False)                    # 옛 설정으로 센 신호는 버림(이미 왔거나, 도우미가 읽기 전 곧 올 것까지)
+            self.corner_quiet = max(self.corner_quiet, time.monotonic() + 0.3)
+
+    def _again(self, why):
+        """도우미가 안 됨 — 다시 띄울 때까지 기다리는 시간을 되풀이할수록 늘림(5초 → 최대 60초)"""
+        print(f"{why} — {self.watch_wait}초 뒤 다시", flush=True)
+        self.watch_next = time.monotonic() + self.watch_wait
+        self.watch_wait = min(60, self.watch_wait * 2)
+
+    def _stop_watcher(self, quiet=False):
+        """표준 입력을 닫으면 도우미가 스스로 끝남. 입력을 오래 멈추지 않게 짧게만 기다리고, 안 끝나면 강제로."""
+        w, self.watcher = self.watcher, None
+        early = not quiet and time.monotonic() - self.watch_born <= 30
+        if not early:
+            self.watch_wait, self.watch_next = 5, 0.0
+        for f in (w.stdin, w.stdout):
+            try:
+                f.close()
+            except OSError:
+                pass
+        try:
+            w.wait(0.2)
+        except subprocess.TimeoutExpired:
+            w.kill()                     # 거둬들이는 것은 파이썬이 나중에(도우미는 입력이 닫혀 스스로 끝남)
+        if early:
+            self._again(f"모서리 도우미가 곧바로 끝남(코드 {w.returncode})")
+
+    def _tell_watcher(self, msg):
+        try:
+            self.watcher.stdin.write(msg)
+            self.watcher.stdin.flush()
+        except (AttributeError, OSError):    # 없거나 끝남 — 다음 차례에 다시 띄움
+            pass
+
+    def _corner_read(self, act=True):
+        """도우미가 알린 모서리. 여러 개가 쌓였으면 마지막 것만(act=False 면 버리기만)."""
+        if not self.watcher:
+            return
+        try:
+            data = os.read(self.watcher.stdout.fileno(), 256)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self._stop_watcher()
+            return
+        last = [int(p) for p in data.split() if p.isdigit()][-1:]
+        if act and last:
+            self._corner_hit(last[0])
+
+    def _corner_hit(self, c):
+        """에어 커서가 모서리에 머묾 → 그 모서리를 쓰는 등록된 기기로. 키·버튼을 누르는 중이면 넘어가지 않음."""
+        before = self.cfg
+        self._load_cfg()
+        if self.cfg is not before:      # 기다리는 사이 설정판에서 바꿨으면 옛 설정으로 센 신호는 버림(같은 자리를 다른 기기에 줬을 수도)
+            return
+        d = sc.at_corner(self.cfg, c)
+        if (self.remote or not d or time.monotonic() < self.corner_quiet or self.held or self.pending or self._buttons() or not self.link.hosts.addr(d["name"])
+                or self.link.pairing_open() or self.link.pending):         # 등록하는 중에는 끊지 않음
+            return
+        print(f"{cn.label(c)}로 넘어감", flush=True)
+        self.use(d["name"])
+
+    def _buttons(self):
+        held = 0                        # 마우스로 끄는 중에 트랙패드를 건드려도 버튼이 안 풀리게 합침
+        for other in self.inputs.values():
+            held |= other.pointer.buttons if other.pointer else 0
+        return held
+
     # ---- 복사한 글 넣기
 
     def paste(self):
@@ -499,9 +654,15 @@ class Bridge:
             self.toggle = False
             self.set_remote(not self.remote, "터미널 r")
         self.on_tick()
+        self._corners()
         fds = {inp.dev.fd: path for path, inp in self.inputs.items()}
-        r, _, _ = select.select(list(fds), [], [], 1.0)
+        w = self.watcher.stdout.fileno() if self.watcher else None
+        r, _, _ = select.select(list(fds) + ([w] if w is not None else []), [], [], 1.0)
         for fd in r:
+            if fd == w:
+                if self.watcher:
+                    self._corner_read()
+                continue
             inp = self.inputs.get(fds[fd])
             if not inp:
                 continue
@@ -524,6 +685,14 @@ class Bridge:
             sig = None
         if sig != self.cfg_sig:
             self.cfg, self.cfg_sig = sc.load(self.keys_file, self.cmd_uid), sig
+            if self.remote:              # 조작 중에 설정판에서 자리·속도를 바꾸면 바로
+                label = self.link.hosts.label_of(self.link.peer or "")
+                dev = sc.device(self.cfg, label) if label else None
+                c = cn.back(dev["corner"]) if dev and "corner" in dev else None
+                if (self.push.corner if self.push else None) != c:
+                    self.push = cn.Push(c) if c is not None else None
+                if sc.tune_of(dev) != (self.tune.pace.percent, round(self.tune.k * 100), self.tune.sign < 0):
+                    self.tune = Tune(*sc.tune_of(dev))
 
     def _check_cmd_file(self):
         if not os.path.lexists(self.cmd_file):
@@ -558,11 +727,23 @@ class Bridge:
 
     def _event(self, inp, ev):
         if ev.type == E.EV_SYN and ev.code == E.SYN_DROPPED:      # 밀려서 신호가 빠짐 → '뗌'을 놓쳤을 수 있으니 모두 뗌
+            before = {p: i.pointer.buttons for p, i in self.inputs.items() if i.pointer}
             if self.remote:
                 self._release_all()
+            for p, i in self.inputs.items():        # 누른 채인 버튼은 그대로(끄는 중에 밀어도 돌아오지 않게)
+                if i.pointer:
+                    down = self._pressed(i)
+                    if isinstance(i.pointer, Mouse):
+                        i.pointer.buttons = sum(bit for code, bit in Mouse.BUTTONS.items() if code in down)
+                    elif E.BTN_LEFT in down or E.BTN_RIGHT in down:     # 두 손가락으로 누른 오른쪽 클릭은 그대로
+                        i.pointer.buttons = before[p] or (0x02 if E.BTN_RIGHT in down else 0x01)
+                    else:
+                        i.pointer.buttons = 0
             names = [E.KEY.get(k) for i in self.inputs.values() if i.keys for k in self._pressed(i)]
             self.held = {n[0] if isinstance(n, list) else n for n in names if n}
             self.pending = None
+            if self.push:
+                self.push.restart()
             return
         button = ev.type == E.EV_KEY and E.BTN_MISC <= ev.code < E.KEY_OK      # 마우스 버튼·손가락 수
         if inp.keys and ev.type == E.EV_KEY and not button:
@@ -572,6 +753,8 @@ class Bridge:
                 return
             if ev.value == 1:
                 self.held.add(name)
+                if self.push:
+                    self.push.restart()          # 상대 모서리에서 친 뒤 조금 밀었다고 돌아오지 않게
             elif ev.value == 0:
                 self.held.discard(name)
             action = self._shortcut(name, ev.value)
@@ -595,10 +778,18 @@ class Bridge:
                 for rep in self.kbd.handle(name, ev.value):
                     self.link.send(rep)
         elif inp.pointer:
+            if isinstance(inp.pointer, Trackpad):
+                inp.pointer.boost = self.tune.k if self.remote else 1.0     # 트랙패드 스크롤은 칸으로 자르기 전에 기기별 속도를
             reps = inp.pointer.handle(ev)       # 손가락 상태는 로컬일 때도 따라감
             if self.remote:
-                held = 0                        # 마우스로 끄는 중에 트랙패드를 건드려도 버튼이 안 풀리게 합침
-                for other in self.inputs.values():
-                    held |= other.pointer.buttons if other.pointer else 0
+                held = self._buttons()
+                busy, sx, sy, hx, hy = bool(self.held or held or self.pending), 0, 0, 0, 0
+                pad = isinstance(inp.pointer, Trackpad)
                 for rep in reps:
-                    self.link.send(rep[:2] + bytes([held]) + rep[3:])
+                    out, dx, dy = self.tune.apply(rep, held, scroll=not pad)     # 기기별 속도
+                    for one in out:
+                        self.link.send(one)
+                    sx, sy, hx, hy = sx + dx, sy + dy, hx + signed(rep[3]), hy + signed(rep[4])
+                # 한 번 움직인 것은(보고서 여러 개로 나뉘어도) 한 번에 셈. 버튼을 누르면(이동 0) 다시 셈, 스크롤만 한 것은 셈에 넣지 않음
+                if self.push and reps and (hx or hy or busy) and self.push.move(sx, sy, busy, int(time.monotonic() * 1000), (hx, hy)):   # 더 민 거리는 손 거리로
+                    self.set_remote(False, "모서리")

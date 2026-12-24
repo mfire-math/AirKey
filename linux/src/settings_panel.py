@@ -9,6 +9,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
+import corner as cn  # noqa: E402
 import shortcuts as sc  # noqa: E402
 from version import VERSION  # noqa: E402
 
@@ -224,7 +225,10 @@ class Panel(Gtk.ApplicationWindow):
         self.status[name] = label(text, *(("caption", "ready") if ready else ("caption",)))
         info = Gtk.Box(spacing=6)
         info.add(self.status[name])
-        info.add(label("· " + sc.LAYOUTS[d["os"]], "caption", ellipsize=Pango.EllipsizeMode.END))
+        speed, scroll, reverse = sc.tune_of(d)
+        info.add(label("· " + sc.LAYOUTS[d["os"]] + (f" · {cn.label(d['corner'])}" if "corner" in d else "")
+                       + (" · 스크롤 반대" if reverse else "") + (f" · 속도 {speed}%" if speed != 100 else "") + (f" · 스크롤 {scroll}%" if scroll != 100 else ""),
+                       "caption", ellipsize=Pango.EllipsizeMode.END))
         row = Gtk.Box(spacing=14)
         row.pack_start(tile, False, False, 0)
         row.pack_start(self.titles(name, info), True, True, 0)
@@ -245,10 +249,21 @@ class Panel(Gtk.ApplicationWindow):
         items = [self.button(f"{sc.LAYOUTS[other]}용으로 바꾸기", self.change_os, name)]
         if ok:
             items.append(self.button("다시 등록", self.pair, name))       # 꺼져 있으면 ok 가 거짓이라 안 나옴
-        items.append(styled(self.button("삭제", self.remove_device, name), "danger"))
+        mark = lambda on, text: ("✓ " if on else "") + text
+        corners = Gtk.Grid(row_spacing=6, column_spacing=6, column_homogeneous=True)     # 화면 자리 그대로 3×3(가운데 = 안 씀)
+        for c, (col, line) in zip((0, 6, 1, 4, None, 5, 2, 7, 3), ((x, y) for y in range(3) for x in range(3))):
+            text = mark(d.get("corner") == c, cn.NAMES[c]) if c is not None else mark("corner" not in d, "안 씀")
+            corners.attach(self.button(text, self.set_corner, (name, c)), col, line, 1, 1)
+        speed, scroll, reverse = sc.tune_of(d)
+        items += [label("모서리·가장자리로 넘어가기", "caption"), corners,
+                  label("커서 속도", "caption"), self.choices(sc.SPEEDS, speed, self.set_speed, name),
+                  label("스크롤 속도", "caption"), self.choices(sc.SCROLL_SPEEDS, scroll, self.set_scroll, name),
+                  self.button(mark(reverse, "스크롤 반대로"), self.set_reverse, name),
+                  styled(self.button("삭제", self.remove_device, name), "danger")]
         for b in items:
-            b.set_valign(Gtk.Align.FILL)
-            b.connect("clicked", lambda _b: pop.popdown())
+            for one in [b] if isinstance(b, Gtk.Button) else b.get_children() if isinstance(b, Gtk.Grid) else []:
+                one.set_valign(Gtk.Align.FILL)
+                one.connect("clicked", lambda _b: pop.popdown())
             menu.add(b)
         menu.show_all()
         pop.add(menu)
@@ -264,6 +279,13 @@ class Panel(Gtk.ApplicationWindow):
         b.set_tooltip_text("눌러서 단축키 바꾸기")
         self.same_key.add_widget(b)
         return styled(b, "waiting") if waiting else b
+
+    def choices(self, values, now, fn, name):
+        """백분율 고르기(한 줄에 셋)"""
+        grid = Gtk.Grid(row_spacing=6, column_spacing=6, column_homogeneous=True)
+        for i, v in enumerate(values):
+            grid.attach(self.button(("✓ " if v == now else "") + f"{v}%", fn, (name, v)), i % 3, i // 3, 1, 1)
+        return grid
 
     @staticmethod
     def button(text, fn, name):
@@ -365,6 +387,46 @@ class Panel(Gtk.ApplicationWindow):
         d = sc.device(cfg, name)
         d["os"] = next(k for k in sc.LAYOUTS if k != d["os"])
         self.store(cfg, f"'{name}'을(를) {sc.LAYOUTS[d['os']]}용으로 바꿨어요. 다음에 조작할 때부터 적용돼요.")
+
+    def set_corner(self, pick):
+        name, c = pick
+        other = sc.clashing(self.cfg, name, c) if c is not None else None
+        if other:
+            self.tell(f"그 자리는 '{other['name']}'의 {cn.label(other['corner'])}와 겹쳐요. 다른 자리를 고르세요.", error=True)
+            return
+        cfg = copy.deepcopy(self.cfg)
+        d = sc.device(cfg, name)
+        if c is None:
+            d.pop("corner", None)
+        else:
+            d["corner"] = c
+        later = "" if name in (self.state or {}).get("registered", ()) else " 등록을 마친 뒤부터 돼요."
+        self.store(cfg, f"화면 {cn.label(c)}에 커서를 1초쯤 대고 있으면 '{name}'(으)로 넘어가요. 돌아올 때는 {cn.toward(cn.back(c))} 길게 미세요. 단축키도 그대로 돼요." + later
+                   if c is not None else f"'{name}'은(는) 화면 끝으로 넘어가지 않아요.")
+
+    def set_option(self, name, key, value, default, msg):
+        """기기별 선택 설정 하나. 기본값이면 지워 둔다(예전 판이 읽어도 되게)."""
+        cfg = copy.deepcopy(self.cfg)
+        d = sc.device(cfg, name)
+        if d is None:
+            return
+        if value == default:
+            d.pop(key, None)
+        else:
+            d[key] = value
+        self.store(cfg, msg)
+
+    def set_speed(self, pick):
+        name, v = pick
+        self.set_option(name, "speed", v, 100, f"'{name}' 커서 속도를 {v}%로 했어요.")
+
+    def set_scroll(self, pick):
+        name, v = pick
+        self.set_option(name, "scroll_speed", v, 100, f"'{name}' 스크롤 속도를 {v}%로 했어요.")
+
+    def set_reverse(self, name):
+        on = not sc.tune_of(sc.device(self.cfg, name))[2]
+        self.set_option(name, "scroll_reverse", on, False, f"'{name}' 스크롤을 {'반대로' if on else '원래 방향으로'} 했어요.")
 
     def remove_device(self, name):
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
